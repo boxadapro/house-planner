@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="sr-Latn">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0f8b7e">
+  <title>Planer doma</title>
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <header>
+    <div class="brand"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11 12 4l9 7v9H3z"/><path d="M9 20v-6h6v6"/></svg>Planer doma</div>
+    <input id="projectName" type="text" aria-label="Naziv projekta" maxlength="80">
+    <nav id="modes" aria-label="Koraci"></nav>
+    <div class="actions">
+      <button id="undo" title="Poništi (Ctrl+Z)">↶</button>
+      <button id="redo" title="Ponovi (Ctrl+Y)">↷</button>
+      <button id="new">Novi</button>
+      <button id="open" title="Otvori .planer.json ili PDF">Otvori</button>
+      <button id="save" title="Sačuvaj projektni fajl (Ctrl+S)">Sačuvaj</button>
+      <button id="png" title="Slika trenutnog prikaza">PNG</button>
+      <button id="pdf" class="primary">Izvezi PDF</button>
+      <button id="help" title="Pomoć i prečice (F1)" aria-label="Pomoć i prečice">?</button>
+    </div>
+  </header>
+
+  <aside id="left"></aside>
+
+  <main>
+    <canvas id="canvas"></canvas>
+    <canvas id="canvas3d" aria-label="3D prikaz" hidden></canvas>
+    <div id="costsheet" hidden></div>
+    <div id="wallbar" hidden role="group" aria-label="Dužina i ugao zida">
+      <label data-field="len"><span>Dužina</span><input id="wbLen" type="text" inputmode="decimal" maxlength="7" autocomplete="off"><em>m</em></label>
+      <label data-field="angle"><span>Ugao</span><input id="wbAng" type="text" inputmode="decimal" maxlength="7" autocomplete="off"><em>°</em></label>
+      <button type="button" id="wbRef" tabindex="-1" title="Izaberi zid od kog se meri ugao"></button>
+      <button type="button" id="wbSide" tabindex="-1" title="Zid na drugu stranu">⇅</button>
+      <button type="button" id="wbGo" tabindex="-1" class="primary" title="Postavi zid (Enter)">Postavi ⏎</button>
+    </div>
+    <div class="zoom">
+      <button id="zoomOut" title="Umanji">−</button>
+      <button id="zoomFit" title="Uklopi crtež (F)">Uklopi</button>
+      <button id="zoomIn" title="Uvećaj">+</button>
+    </div>
+    <div class="zoom sheetbtns" id="sheetbtns">
+      <button id="openLeft" type="button">☰ Alati</button>
+      <button id="openRight" type="button">⚙ Svojstva</button>
+    </div>
+    <div id="walkpad" hidden aria-label="Kretanje">
+      <button data-walk="arrowleft" aria-label="Okreni levo">⟲</button>
+      <button data-walk="w" aria-label="Napred">▲</button>
+      <button data-walk="arrowright" aria-label="Okreni desno">⟳</button>
+      <button data-walk="a" aria-label="Levo">◀</button>
+      <button data-walk="s" aria-label="Nazad">▼</button>
+      <button data-walk="d" aria-label="Desno">▶</button>
+    </div>
+    <div id="toast" role="status"></div>
+  </main>
+
+  <aside id="right"></aside>
+
+  <footer>
+    <span id="hint"></span>
+    <span id="coords"></span>
+    <span id="toggles"></span>
+  </footer>
+
+  <input id="file" type="file" accept=".pdf,.json,application/pdf,application/json" hidden>
+
+  <dialog id="wizard">
+    <form id="wizardForm">
+      <h2>Novi projekat</h2>
+      <div class="types">
+        <label><input type="radio" name="type" value="kuca" checked><span><b>🏡 Kuća</b>plac, dvorište i etaže</span></label>
+        <label><input type="radio" name="type" value="stan"><span><b>🏢 Stan</b>raspored i enterijer</span></label>
+      </div>
+      <label class="field"><span>Naziv projekta</span><input name="name" type="text" maxlength="80" placeholder="npr. Kuća na Fruškoj gori"></label>
+      <label class="field"><span>Orijentacija: ulaz / ulica (donja strana crteža) gleda na</span><select name="facing"></select></label>
+
+      <fieldset data-only="kuca">
+        <legend>Plac</legend>
+        <label class="field"><span>Oblik</span>
+          <select name="shape">
+            <option value="rect">Pravougaonik</option>
+            <option value="L">L oblik</option>
+            <option value="trapez">Trapez</option>
+            <option value="custom">Nacrtaću sam, tačku po tačku</option>
+          </select>
+        </label>
+        <div class="row dims" id="plotSize">
+          <label class="field"><span>Širina (m)</span><input name="plotW" type="text" inputmode="decimal" value="20"></label>
+          <label class="field"><span>Dubina (m)</span><input name="plotD" type="text" inputmode="decimal" value="30"></label>
+        </div>
+      </fieldset>
+
+      <fieldset>
+        <legend>Objekat</legend>
+        <label class="check"><input type="checkbox" name="walls" checked>Odmah nacrtaj spoljne zidove</label>
+        <div class="row dims" data-only="kuca">
+          <label class="field"><span>Širina kuće (m)</span><input name="houseW" type="text" inputmode="decimal" value="10"></label>
+          <label class="field"><span>Dubina kuće (m)</span><input name="houseD" type="text" inputmode="decimal" value="8"></label>
+        </div>
+        <div class="row dims" data-only="stan">
+          <label class="field"><span>Širina stana (m)</span><input name="flatW" type="text" inputmode="decimal" value="9"></label>
+          <label class="field"><span>Dubina stana (m)</span><input name="flatD" type="text" inputmode="decimal" value="7"></label>
+        </div>
+        <p class="note">Spoljne mere. Oblik posle slobodno menjaš pomeranjem i dodavanjem zidova.</p>
+      </fieldset>
+
+      <div class="dialog-actions">
+        <button type="button" id="wizardOpen">Otvori sačuvan…</button>
+        <button type="button" id="wizardExample">Pogledaj primer</button>
+        <span></span>
+        <button type="button" id="wizardCancel">Odustani</button>
+        <button type="submit" class="primary">Napravi projekat</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="helpDialog">
+    <form method="dialog">
+      <h2>Pomoć</h2>
+      <h4>Kako se radi nešto</h4>
+      <details open>
+        <summary>Redosled koraka</summary>
+        <ol>
+          <li data-only="kuca"><b>Plac</b>: oblik placa, ulica i položaj kuće.</li>
+          <li><b>Raspored</b>: zidovi, sobe, vrata, prozori, spratovi, stepeništa, stubovi, trem i terase.</li>
+          <li data-only="kuca"><b>Krov</b>: glavni krov, delovi krova i krov nad tremom ili terasom.</li>
+          <li><b>Zidovi</b> i <b>Grejanje</b>: blokovi, izolacija i raspored grejanja.</li>
+          <li><b>Enterijer</b> i <b>Instalacije</b>: nameštaj, podovi, boje, struja i voda.</li>
+          <li data-only="kuca"><b>Dvorište</b>: staze, parking, bašta, drveće i ograda.</li>
+          <li><b>Predmer</b>, <b>3D prikaz</b> i <b>Izvezi PDF</b>.</li>
+        </ol>
+      </details>
+      <details data-only="kuca">
+        <summary>Krov nad garažom ili parkingom</summary>
+        <p>U koraku <b>Krov</b> izaberi <b>Deo krova (K)</b> i prevuci pravougaonik preko tog dela. Visinu i stubove program određuje sam; vrstu, nagib i stranu na koju pada voda menjaš desno. Ako deo kuće ima sprat samo iznad jednog dela, u levom panelu izaberi vrstu krova pa klikni deo ili <b>Pokrij sve niže delove</b>.</p>
+      </details>
+      <details data-only="kuca">
+        <summary>Prozor preko dva sprata</summary>
+        <p>Ako zid postoji na oba sprata na istom mestu (npr. uz stepenište), klikni prozor i uključi <b>Prozor preko dva sprata</b>; <b>Zalazi u drugi sprat</b> podešava visinu, a <b>Bez ploče ispred prozora</b> pravi svetlarnik bez međuspratne ploče.</p>
+      </details>
+      <details data-only="kuca">
+        <summary>Da li krov ide preko trema ili terase</summary>
+        <p>Klikni na trem ili terasu (korak <b>Raspored</b> ili <b>Krov</b>) i u polju <b>Krov</b> izaberi: bez krova, ravna nadstrešnica, poseban krov ili produžetak glavnog krova kuće (kada iznad nema sprata).</p>
+      </details>
+      <details>
+        <summary>Zid tačne dužine i ugla</summary>
+        <p>Dok crtaš zid ukucaj dužinu (npr. 3,45) i pritisni <b>Enter</b>; <b>Tab</b> prelazi na ugao. Za nacrtan zid klikni ga i promeni dužinu desno: menja se samo taj zid.</p>
+      </details>
+      <details>
+        <summary>Čuvanje rada</summary>
+        <p>Rad se sam čuva u pregledaču. Za sigurnu kopiju klikni <b>Sačuvaj</b> ili <b>Izvezi PDF</b>; oba fajla se kasnije otvaraju dugmetom <b>Otvori</b>.</p>
+      </details>
+      <details>
+        <summary>Telefon i tablet</summary>
+        <p>Dugmad <b>Alati</b> i <b>Svojstva</b> otvaraju donje panele. Jedan prst pomera crtež, dva prsta zumiraju. U 3D šetnji koristi dugmad na ekranu.</p>
+      </details>
+      <h4>Prečice</h4>
+      <table class="keys">
+        <tr><td><kbd>Točkić</kbd></td><td>Zum</td></tr>
+        <tr><td><kbd>Space</kbd> + prevlačenje, desno dugme</td><td>Pomeranje crteža</td></tr>
+        <tr><td><kbd>F</kbd></td><td>Uklopi crtež</td></tr>
+        <tr><td><kbd>V</kbd> <kbd>M</kbd></td><td>Izbor, merenje</td></tr>
+        <tr><td><kbd>Z</kbd> <kbd>S</kbd> <kbd>D</kbd> <kbd>P</kbd></td><td>Zid, soba, vrata, prozor (Raspored)</td></tr>
+        <tr data-only="kuca"><td><kbd>K</kbd></td><td>Deo krova (Krov)</td></tr>
+        <tr><td><kbd>R</kbd>, <kbd>Shift</kbd>+<kbd>R</kbd></td><td>Rotiraj za 90°, za 15°</td></tr>
+        <tr><td><kbd>Strelice</kbd>, sa <kbd>Shift</kbd></td><td>Pomeri za 1 cm, za 10 cm</td></tr>
+        <tr><td><kbd>Ctrl</kbd>+<kbd>D</kbd> / <kbd>C</kbd> / <kbd>V</kbd></td><td>Dupliraj, kopiraj, nalepi</td></tr>
+        <tr><td><kbd>Ctrl</kbd>+<kbd>A</kbd>, <kbd>Shift</kbd>+klik</td><td>Izbor više elemenata</td></tr>
+        <tr><td><kbd>Delete</kbd></td><td>Obriši</td></tr>
+        <tr><td><kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Y</kbd></td><td>Poništi, ponovi</td></tr>
+        <tr><td><kbd>Ctrl</kbd>+<kbd>S</kbd></td><td>Sačuvaj fajl</td></tr>
+        <tr><td><kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd>, strelice</td><td>Šetnja u 3D prikazu (<kbd>Shift</kbd> brže)</td></tr>
+      </table>
+      <div class="dialog-actions"><span></span><button class="primary" id="helpClose" autofocus>Zatvori</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="exportDialog">
+    <form id="exportForm">
+      <h2>Izvoz u PDF</h2>
+      <div class="row dims">
+        <label class="field"><span>Papir</span><select name="paper"><option>A4</option><option>A3</option></select></label>
+        <label class="field"><span>Razmera</span><select name="scale"><option value="0">Automatski</option><option value="50">1:50</option><option value="75">1:75</option><option value="100">1:100</option><option value="150">1:150</option><option value="200">1:200</option><option value="500">1:500</option></select></label>
+      </div>
+      <label class="check" data-only="kuca"><input type="checkbox" name="site" checked>Situacija: plac i dvorište</label>
+      <label class="check" data-only="kuca"><input type="checkbox" name="roof">Na situaciji prikaži krov umesto rasporeda</label>
+      <label class="check" data-only="kuca"><input type="checkbox" name="roofPlan" checked>Plan krova: delovi, padovi i mere</label>
+      <label class="check"><input type="checkbox" name="blueprint" checked>Osnove sa merama (bez nameštaja)</label>
+      <label class="check"><input type="checkbox" name="furnished" checked>Osnove sa nameštajem i podovima</label>
+      <label class="check"><input type="checkbox" name="pictures" checked>3D prikazi</label>
+      <label class="check"><input type="checkbox" name="walls" checked>Zidovi i izolacija: preseci i količine</label>
+      <label class="check"><input type="checkbox" name="heating" checked>Grejanje: raspored i proračun</label>
+      <label class="check"><input type="checkbox" name="wiring" checked>Plan instalacija: struja i voda</label>
+      <label class="check"><input type="checkbox" name="tables" checked>Pregled površina i spisak opreme</label>
+      <label class="check"><input type="checkbox" name="costs" checked>Predmer i troškovi</label>
+      <p class="note">Ceo projekat se čuva unutar PDF-a, pa isti PDF možeš kasnije da otvoriš dugmetom „Otvori“ i nastaviš rad.</p>
+      <div class="dialog-actions">
+        <span></span>
+        <button type="button" id="exportCancel">Odustani</button>
+        <button type="submit" id="exportGo" class="primary">Napravi PDF</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="js/geometry.js"></script>
+  <script src="js/catalog.js"></script>
+  <script src="js/decor.js"></script>
+  <script src="js/exterior.js"></script>
+  <script src="js/model.js"></script>
+  <script src="js/rooms.js"></script>
+  <script src="js/walls.js"></script>
+  <script src="js/stairs.js"></script>
+  <script src="js/porch.js"></script>
+  <script src="js/roofs.js"></script>
+  <script src="js/build.js"></script>
+  <script src="js/heating.js"></script>
+  <script src="js/install.js"></script>
+  <script src="js/costs.js"></script>
+  <script src="js/render.js"></script>
+  <script src="js/editor.js"></script>
+  <script src="js/gl.js"></script>
+  <script src="js/models3d.js"></script>
+  <script src="js/scene3d.js"></script>
+  <script src="js/view3d.js"></script>
+  <script src="js/ui.js"></script>
+  <script src="js/panels.js"></script>
+  <script src="js/paint.js"></script>
+  <script src="js/extui.js"></script>
+  <script src="js/planui.js"></script>
+  <script src="js/roofui.js"></script>
+  <script src="js/export.js"></script>
+  <script src="js/main.js"></script>
+</body>
+</html>

@@ -1,0 +1,449 @@
+/* Paneli za korake „Zidovi“ i „Grejanje“ i za prostor ispred placa. */
+window.PD = window.PD || {};
+
+PD.panels = (function () {
+  const G = PD.geo, M = PD.model, R = PD.render, E = PD.editor, B = PD.build, H = PD.heat, X = PD.ext;
+  const S = E.state;
+  const P = () => M.project;
+  let wallKind = 'strane';
+
+  const kit = () => PD.ui.kit;
+  const f2 = v => R.fmt(v, 2);
+  const cm = v => B.cm(v) + ' cm';
+  const uText = v => f2(v) + ' W/m²K';
+  const kw = w => R.fmt(w / 1000, 1) + ' kW';
+  const watt = w => Math.round(w / 10) * 10 + ' W';
+  const commit = () => M.commit();
+
+  /* ocena koeficijenta U prema Pravilniku */
+  function verdict(value, limit) {
+    const { h } = kit();
+    const good = value <= limit.novi + 0.0049, ok = value <= limit.stari + 0.0049;
+    return h('p', { class: 'verdict ' + (good ? 'good' : ok ? 'mid' : 'bad') },
+      good ? `✔ U = ${uText(value)} zadovoljava (najviše ${f2(limit.novi)} za novu gradnju).`
+        : ok && limit.stari !== limit.novi ? `● U = ${uText(value)} prolazi samo za postojeće zgrade (najviše ${f2(limit.stari)}). Za novu gradnju treba ${f2(limit.novi)}.`
+          : `✖ U = ${uText(value)} je preko dozvoljenog (${f2(limit.novi)} za novu gradnju).`);
+  }
+
+  function section(comp, kind) {
+    const { h } = kit();
+    const W = 246, H_ = 96, k = 2;
+    const canvas = h('canvas', { width: W * k, height: H_ * k, class: 'section', role: 'img', 'aria-label': 'Presek zida: ' + B.layers(comp).map(l => `${l.name} ${cm(l.d)}`).join(', ') });
+    B.drawSection(canvas.getContext('2d'), comp, kind, 0, 0, W * k, (H_ - 20) * k, k);
+    return canvas;
+  }
+
+  /* Uređivanje sastava jednog zida; save dobija novi sastav. */
+  function compEditor(comp, kind, save) {
+    const { h, selectField, numField, stat, note } = kit();
+    const block = B.BLOCKS[comp.block];
+    const set = patch => { save(Object.assign({}, comp, patch)); commit(); };
+    const setBlock = id => {
+      const b = B.BLOCKS[id];
+      const size = b.sizes.reduce((a, s) => (Math.abs(s - comp.size) < Math.abs(a - comp.size) ? s : a));
+      const insulated = comp.insul !== 'nema' && comp.d > 0;
+      set({ block: id, size, pin: b.bare ? 0 : comp.pin || 1.5, pout: b.bare ? 0 : comp.pout || (insulated ? 0.7 : kind === 'spoljni' ? 2 : 1.5) });
+    };
+    const setInsul = id => {
+      if (id === 'nema') set({ insul: id, d: 0, pout: block.bare ? 0 : kind === 'spoljni' ? 2 : 1.5 });
+      else set({ insul: id, d: comp.d || (kind === 'spoljni' ? 10 : 5), pout: block.bare ? 0 : comp.insul === 'nema' ? 0.7 : comp.pout });
+    };
+    const blocks = Object.entries(B.BLOCKS).filter(([id, b]) => b.kinds.includes(kind) || id === comp.block);
+    const sizes = block.sizes.includes(comp.size) ? block.sizes : [...block.sizes, comp.size].sort((a, b) => a - b);
+    return [
+      section(comp, kind),
+      selectField('compBlock', 'Osnova (blok / cigla)', comp.block, blocks.map(([id, b]) => [id, b.name]), setBlock),
+      note(`${block.note} λ ≈ ${R.fmt(block.l, 2)} W/mK.`),
+      selectField('compSize', 'Debljina bloka', comp.size, sizes.map(s => [s, cm(s)]), v => set({ size: +v })),
+      numField('compSizeOwn', 'ili druga debljina', comp.size, 'cm', v => set({ size: Math.max(5, Math.min(60, v)) }), 5),
+      selectField('compInsul', kind === 'spoljni' ? 'Izolacija (ako strana nema svoju)' : 'Izolacija', comp.insul, Object.entries(B.INSUL).map(([id, i]) => [id, i.name]), setInsul),
+      comp.insul !== 'nema' && numField('compD', 'Debljina izolacije', comp.d, 'cm', v => set({ d: Math.min(40, v) }), 0),
+      comp.insul !== 'nema' && note(`${B.INSUL[comp.insul].note} λ ≈ ${R.fmt(B.INSUL[comp.insul].l, 3)} W/mK.`),
+      !block.bare && h('div', { class: 'row dims' },
+        numField('compPin', kind === 'spoljni' ? 'Malter unutra' : 'Malter, strana 1', comp.pin, 'cm', v => set({ pin: Math.min(5, v) }), 0),
+        numField('compPout', kind === 'spoljni' ? 'Završni sloj spolja' : 'Malter, strana 2', comp.pout, 'cm', v => set({ pout: Math.min(5, v) }), 0)),
+      stat('Ukupna debljina zida', cm(B.thickness(comp))),
+      kind === 'spoljni' ? null : stat('Koeficijent U', uText(B.u(comp, kind))),
+    ];
+  }
+
+  /* ocena i predlog izolacije za zid ka spoljnom vazduhu */
+  function outerCheck(comp, save) {
+    const { button, note } = kit();
+    const need = B.needed(comp, B.LIMITS.spoljni.novi);
+    const have = comp.insul === 'nema' ? 0 : comp.d;
+    return [
+      verdict(B.u(comp, 'spoljni'), B.LIMITS.spoljni),
+      need.d > have
+        ? button(`Postavi ${need.d} cm: ${B.insulName(need.insul)}`, () => { save(Object.assign({}, comp, { insul: need.insul, d: need.d, pout: B.BLOCKS[comp.block].bare ? 0 : 0.7 })); commit(); }, 'wide', 'Najmanja debljina izolacije za U ≤ 0,30')
+        : note(need.d ? `Za U ≤ ${f2(B.LIMITS.spoljni.novi)} dovoljno je najmanje ${need.d} cm ove izolacije.` : 'Ovaj blok i bez izolacije ispunjava uslov.'),
+    ];
+  }
+
+  function autoBlock() {
+    const { heading, selectField, button, note, h, toast } = kit();
+    const p = P(), b = p.build;
+    const grow = selectField('grow', 'Kada se debljina promeni', b.grow, [['out', 'Kuća se širi upolje (sobe ostaju)'], ['in', 'Spoljne mere ostaju iste']], v => { b.grow = v; commit(); });
+    const toggle = h('label', { class: 'check block' }, h('input', { type: 'checkbox', checked: b.auto, 'data-key': 'autoT', onchange: e => { b.auto = e.target.checked; S.selection = null; commit(); E.fit(); if (b.auto) toast('Debljine zidova sada same prate blok i izolaciju. Ctrl+Z vraća prethodno.'); } }), 'Debljine na crtežu se računaju same');
+    if (b.auto) return [heading('Debljine na crtežu'), toggle, grow, note('Unutrašnji zidovi imaju stalnu debljinu po vrsti, a spoljnima se na osnovu dodaje izolacija.')];
+    const n = B.mismatch(p);
+    return [heading('Debljine na crtežu'), toggle, grow,
+      n ? h('div', {}, note(`Zidova čija debljina ne odgovara sastavu: ${n} (na planu su oivičeni isprekidano).`),
+        button('Primeni debljine jednom', () => { B.apply(p, b.grow); S.selection = null; commit(); E.fit(); toast('Debljine zidova su usklađene sa sastavom. Ctrl+Z vraća prethodno.'); }, 'primary wide'))
+        : h('p', { class: 'verdict good' }, '✔ Debljine na crtežu odgovaraju sastavu zidova.')];
+  }
+
+  function quantityList() {
+    const { heading, h, note } = kit();
+    const list = B.quantities(P());
+    if (!list.length) return [];
+    return [heading('Okvirne količine'),
+      ...list.map(q => h('div', { class: 'qty' },
+        h('b', {}, `${B.KINDS[q.kind]}: ${B.short(q.comp)}`),
+        h('span', {}, `dužina ${R.fmt(q.length, 1)} m, površina ${R.fmt(q.area, 1)} m²`),
+        h('span', {}, `zid: ${R.fmt(q.volume, 1)} m³` + (q.pieces ? `, oko ${q.pieces} blokova` : '')),
+        q.insulArea ? h('span', {}, `izolacija: ${R.fmt(q.insulArea, 1)} m² × ${cm(q.comp.d)}`) : null)),
+      note('Bez otpada i bez nadvratnika, serklaža i temelja. Broj blokova zavisi od proizvođača.')];
+  }
+
+  const OTHER_INSULATION = [
+    ['Fasadni sistem (ETICS)', 'Redom: lepak, izolacione ploče, tiplovi, armirni sloj sa staklenom mrežicom, podloga i završni malter. Slojeve je najbolje uzeti od istog proizvođača.'],
+    ['Ventilisana fasada', 'Vuna na zidu, paropropusna folija, vazdušni razmak i obloga (drvo, ploče, kamen).'],
+    ['Sokla i ukopani zidovi', 'Hidroizolacija (bitumenske trake ili polimercementni premaz), preko nje stirodur (XPS) i čepasta folija.'],
+    ['Zaštita od vlage iz tla', 'Hidroizolacija ispod zidova i podne ploče, spojena u celinu, sprečava kapilarnu vlagu.'],
+    ['Parna brana i folije', 'Kod skeleta, krova i vune: parna brana sa tople (unutrašnje) strane, paropropusna i vodonepropusna folija sa hladne.'],
+    ['Zvučna izolacija', 'Mineralna vuna u gips zidovima i između stanova; teški zidovi bolje zadržavaju buku.'],
+    ['Zaštita od požara', 'Kamena vuna ne gori. Za više objekte propisi traže negorive materijale ili protivpožarne pojaseve.'],
+  ];
+
+  function materialInfo() {
+    const { h, heading, note } = kit();
+    const item = (name, text) => h('p', { class: 'note' }, h('b', {}, name + '. '), text);
+    const fold = (title, body) => h('details', { class: 'info' }, h('summary', {}, title), body);
+    return [heading('O materijalima'),
+      fold('Blokovi i cigle', Object.values(B.BLOCKS).map(b => item(`${b.name} (λ ≈ ${R.fmt(b.l, 2)})`, b.note))),
+      fold('Toplotna izolacija', Object.values(B.INSUL).filter(i => i.note).map(i => item(`${i.name} (λ ≈ ${R.fmt(i.l, 3)})`, i.note))),
+      fold('Ostale izolacije na zidu', OTHER_INSULATION.map(([a, b]) => item(a, b))),
+      note('Manji λ znači bolju izolaciju. Vrednosti su tipične; za konkretan proizvod proveri deklaraciju proizvođača.')];
+  }
+
+  /* ---------- korak „Zidovi“ ---------- */
+  const clone = o => JSON.parse(JSON.stringify(o));
+  let allFloors = true;
+
+  /* Posle izmene debljine zid se pomera i može dobiti drugu oznaku: izbor se vraća po mestu. */
+  function reselect(w) {
+    const mid = { x: (w.a.x + w.b.x) / 2, y: (w.a.y + w.b.y) / 2 };
+    const dir = { x: w.b.x - w.a.x, y: w.b.y - w.a.y };
+    return () => {
+      const L = Math.hypot(dir.x, dir.y) || 1;
+      let best = null, bd = 80;
+      for (const q of E.floor().walls) {
+        const l = G.dist(q.a, q.b) || 1;
+        if (Math.abs((q.b.x - q.a.x) * dir.y - (q.b.y - q.a.y) * dir.x) / (l * L) > 0.05) continue;
+        const d = G.projectOnSegment(mid, q.a, q.b).d;
+        if (d < bd) { bd = d; best = q; }
+      }
+      E.select(best ? { kind: 'wall', obj: best } : null);
+    };
+  }
+
+  /* Zadaje izolaciju jednoj strani (null: kao ostale). */
+  function setSide(side, iso) {
+    const p = P(), here = E.floor();
+    const again = S.selection && S.selection.kind === 'wall' ? reselect(S.selection.obj) : null;
+    const targets = [side];
+    if (allFloors) for (const f of p.floors) if (f !== here) targets.push(...B.sides(p, f).filter(q => q.name === side.name));
+    for (const t of targets) for (const w of t.walls) { if (iso) w.iso = clone(iso); else delete w.iso; }
+    M.invalidate(); commit();
+    if (again) again();
+    if (p.build.auto) PD.editor.redraw();
+  }
+
+  const defaultIsoText = () => {
+    const c = P().build.walls.spoljni;
+    return B.hasInsul(c) ? `${B.insulName(c.insul)} ${cm(c.d)}` : 'bez izolacije';
+  };
+
+  function sideFields(side, key) {
+    const { selectField, numField } = kit();
+    const iso = side.iso, c = P().build.walls.spoljni;
+    return [
+      selectField(key + 'Insul', null, iso ? iso.insul : '', [['', 'Kao na ostalim stranama'], ...Object.entries(B.INSUL).map(([id, i]) => [id, i.name])],
+        v => setSide(side, v ? { insul: v, d: v === 'nema' ? 0 : (iso && iso.d) || c.d || 10 } : null)),
+      iso && iso.insul !== 'nema' && numField(key + 'D', 'Debljina izolacije', iso.d, 'cm', v => setSide(side, { insul: iso.insul, d: Math.max(1, Math.min(40, v)) }), 1),
+    ];
+  }
+
+  function floorsCheck() {
+    const { h } = kit();
+    return P().floors.length > 1 && h('label', { class: 'check block' }, h('input', { type: 'checkbox', checked: allFloors, 'data-key': 'allFloors', onchange: e => { allFloors = e.target.checked; } }), 'Izbor važi za tu stranu na svim etažama');
+  }
+
+  function sidesPanel() {
+    const { h, heading, selectField, numField, button, note } = kit();
+    const p = P(), c = p.build.walls.spoljni, list = B.sides(p, E.floor());
+    const setAll = patch => { Object.assign(c, patch); commit(); };
+    const own = p.floors.some(f => f.walls.some(w => w.iso || w.c));
+    return [heading('Izolacija na svim spoljnim zidovima'),
+      selectField('allInsul', 'Vrsta izolacije', c.insul, Object.entries(B.INSUL).map(([id, i]) => [id, i.name]),
+        v => setAll(v === 'nema' ? { insul: v, d: 0, pout: B.BLOCKS[c.block].bare ? 0 : 2 } : { insul: v, d: c.d || 10, pout: B.BLOCKS[c.block].bare ? 0 : 0.7 })),
+      c.insul !== 'nema' && numField('allD', 'Debljina izolacije', c.d, 'cm', v => setAll({ d: Math.max(1, Math.min(40, v)) }), 1),
+      ...outerCheck(c, next => { p.build.walls.spoljni = next; }),
+      own && button('Poništi izbore po stranama', () => { for (const f of p.floors) for (const w of f.walls) { delete w.iso; delete w.c; } S.selection = null; commit(); }, 'wide'),
+      heading('Po stranama kuće'),
+      !list.length && note('Spoljne strane se prepoznaju kada zidovi zatvore prostor.'),
+      floorsCheck(),
+      ...list.map((side, n) => {
+        const u = B.u(side.comp, 'spoljni');
+        return h('div', { class: 'sidebox' },
+          h('button', { class: 'sidename', title: 'Pokaži na planu', onclick: () => E.select({ kind: 'wall', obj: side.longest }) },
+            h('b', {}, side.name), h('span', {}, `${R.fmt(side.length, 1)} m · ${cm(B.thickness(side.comp))}`),
+            h('em', { class: u <= 0.3049 ? 'good' : u <= 0.4049 ? 'mid' : 'bad' }, 'U ' + f2(u))),
+          sideFields(side, 'side' + n));
+      }),
+      note('Debljina zida = osnova (blok i unutrašnji malter) + izolacija + spoljni sloj. Stranu biraš i klikom na zid.')];
+  }
+
+  function wallsLeft(tools) {
+    const { h, heading, selectField, numField, note, floorBar } = kit();
+    const p = P(), b = p.build;
+    const pick = id => { wallKind = id; if (S.selection) E.select(null); else PD.ui.renderAll(); };
+    const card = (id, title, right, lines) => h('button', { class: wallKind === id && !S.selection ? 'on' : '', 'data-kind': id, onclick: () => pick(id) },
+      h('b', {}, title, right && h('em', {}, right)), lines.map(t => h('span', {}, t)));
+    const kinds = h('div', { class: 'cardlist' },
+      card('strane', 'Izolacija po stranama', '', ['Za svaku spoljnu stranu posebno']),
+      Object.entries(B.KINDS).map(([id, name]) => {
+        const c = b.walls[id];
+        return id === 'spoljni' ? card(id, 'Spoljni zid: osnova', cm(c.size + c.pin), [`${B.BLOCKS[c.block].name.split(' (')[0]} ${cm(c.size)} i unutrašnji malter`, B.hasInsul(c) ? `sa izolacijom ${defaultIsoText()}: ${cm(B.thickness(c))}` : `bez izolacije: ${cm(B.thickness(c))}`])
+          : card(id, name, cm(B.thickness(c)), [B.short(c)]);
+      }));
+    const same = (x, y) => JSON.stringify(x) === JSON.stringify(y);
+    const presets = wallKind !== 'strane' && h('div', { class: 'cardlist small' }, B.PRESETS[wallKind].map((c, i) =>
+      h('button', { class: same(c, b.walls[wallKind]) ? 'on' : '', 'data-preset': i, onclick: () => { b.walls[wallKind] = clone(c); S.selection = null; commit(); } },
+        h('b', {}, B.short(c), h('em', {}, cm(B.thickness(c)))), wallKind === 'spoljni' ? h('span', {}, 'U = ' + f2(B.u(c, wallKind))) : null)));
+
+    const insulOptions = Object.entries(B.INSUL).map(([id, i]) => [id, i.name]);
+    const slabFields = (key, target) => [
+      selectField(key + 'Insul', 'Izolacija', target.insul, insulOptions, v => { target.insul = v; if (v !== 'nema' && !target.d) target.d = 10; commit(); }),
+      target.insul !== 'nema' && numField(key + 'D', 'Debljina izolacije', target.d, 'cm', v => { target.d = Math.min(60, v); commit(); }, 0),
+    ];
+    const flat = p.type === 'stan';
+    const roofShown = !flat || b.above === 'krov';
+    const mode = B.roofMode(p);
+    const groundShown = !flat || b.below !== 'grejano';
+    return [floorBar(),
+      h('section', {}, heading('Alati'), h('div', { class: 'tools' }, tools)),
+      h('section', {}, heading('Debljine zidova'), kinds),
+      presets && h('section', {}, heading('Gotovi sastavi'), presets),
+      flat && h('section', {}, heading('Oko stana'),
+        selectField('above', 'Iznad stana je', b.above, [['grejano', 'drugi grejani stan'], ['krov', 'krov ili tavan']], v => { b.above = v; commit(); }),
+        selectField('below', 'Ispod stana je', b.below, [['grejano', 'drugi grejani stan'], ['negrejano', 'negrejan prostor (podrum, garaža)'], ['zemlja', 'tlo (prizemlje)']], v => { b.below = v; commit(); }),
+        note('Spoljni zid ka susedu: klikni ga i izaberi „grejan prostor“.')),
+      roofShown && h('section', {}, heading('Krov / tavanica'),
+        p.type === 'kuca' && PD.ext.isFlat(p.house.roof) ? note('Ravan krov: izolacija je u samom krovu.')
+          : selectField('roofMode', 'Gde je izolacija', b.roof.mode, [['tavan', 'U tavanici ka negrejanom tavanu'], ['krov', 'U krovu (grejano potkrovlje)']], v => { b.roof.mode = v; commit(); }),
+        slabFields('roof', b.roof), verdict(B.roofU(p), B.LIMITS[mode === 'tavan' ? 'tavan' : 'krov'])),
+      groundShown && h('section', {}, heading(flat && b.below === 'negrejano' ? 'Pod ka negrejanom' : 'Pod na zemlji'),
+        slabFields('ground', b.ground), verdict(B.groundU(p), B.LIMITS.pod)),
+      h('section', {}, heading('Prozori'),
+        selectField('window', 'Vrsta stakla', b.window, Object.entries(B.WINDOWS).map(([id, w]) => [id, w[0]]), v => { b.window = v; commit(); }),
+        verdict(B.windowU(p), B.LIMITS.prozor)),
+    ];
+  }
+
+  function wallsRight() {
+    const { heading, note, h } = kit();
+    const b = P().build;
+    if (wallKind === 'strane') return [...sidesPanel(), ...autoBlock(), ...quantityList(), ...materialInfo()];
+    const comp = b.walls[wallKind];
+    const save = c => { b.walls[wallKind] = c; };
+    return [heading(B.KINDS[wallKind] + (wallKind === 'spoljni' ? ': osnova i izolacija' : ': sastav')),
+      ...compEditor(comp, wallKind, save),
+      ...(wallKind === 'spoljni' ? outerCheck(comp, save) : []),
+      wallKind === 'spoljni' && note('Osnova je ista za sve strane. Izolacija odavde važi za strane koje nemaju svoj izbor.'),
+      wallKind === 'pregradni' && note('Za pojedini zid vrstu (noseći ili pregradni) biraš klikom na njega.'),
+      P().floors.some(f => f.walls.some(w => w.c)) && h('p', { class: 'note' }, 'Neki zidovi imaju poseban sastav i ne menjaju se ovim podešavanjem.'),
+      ...autoBlock(), ...quantityList(), ...materialInfo()];
+  }
+
+  function wallDetail(w) {
+    const { heading, stat, selectField, button, note, h } = kit();
+    const p = P(), floor = E.floor();
+    const i = B.info(p, floor).get(w.id);
+    const total = B.thickness(i.comp);
+    const setProp = (key, value) => { const again = reselect(w); if (value) w[key] = value; else delete w[key]; M.invalidate(); commit(); again(); };
+    const env = i.env;
+    const kindForU = env === 'spolja' ? 'spoljni' : i.kind === 'spoljni' ? 'nosivi' : i.kind;
+    const side = i.outward && B.sides(p, floor).find(s => s.walls.includes(w));
+    const base = i.comp.size + i.comp.pin;
+    return [heading(side ? 'Strana: ' + side.name : 'Izabrani zid'),
+      side && stat('Dužina strane', R.fmt(side.length, 2) + ' m'),
+      !side && stat('Dužina (osa)', R.m(G.dist(w.a, w.b))),
+      section(i.comp, env === 'spolja' ? 'spoljni' : kindForU),
+      side && stat('Osnova (blok i unutrašnji malter)', cm(base)),
+      side && B.hasInsul(i.comp) && stat('Izolacija', '+ ' + cm(i.comp.d)),
+      side && i.comp.pout > 0 && stat('Spoljni sloj (malter / fasada)', '+ ' + cm(i.comp.pout)),
+      stat('Ukupna debljina', cm(total)),
+      Math.abs(w.t - total) > 0.05 && stat('Trenutno na crtežu', cm(w.t)),
+      side && heading('Izolacija ove strane'), side && floorsCheck(), side && sideFields(side, 'one'),
+      side && env === 'spolja' && verdict(B.u(i.comp, 'spoljni'), B.LIMITS.spoljni),
+      side && button('Pregled svih strana', () => { wallKind = 'strane'; E.select(null); }, 'wide'),
+      heading('Ovaj deo zida'),
+      selectField('wKind', 'Vrsta zida', w.kind || '', [['', `Automatski (${B.KINDS[i.kind].toLowerCase()})`], ...Object.entries(B.KINDS)], v => setProp('kind', v)),
+      selectField('wEnv', 'Sa druge strane zida', w.env || '', [['', i.outward ? 'Automatski (napolju)' : 'Automatski (prema sobama)'], ['spolja', 'Spoljni vazduh'], ['grejano', 'Grejan prostor (npr. sused)'], ['negrejano', 'Negrejan (garaža, stubište)']], v => setProp('env', v)),
+      h('label', { class: 'check block' }, h('input', { type: 'checkbox', checked: !!w.c, 'data-key': 'ownComp', onchange: e => setProp('c', e.target.checked ? clone(i.comp) : null) }), 'Drugi blok samo za ovaj deo (napredno)'),
+      w.c ? h('div', {}, compEditor(w.c, i.kind, c => { const again = reselect(w); w.c = c; setTimeout(again); }))
+        : button(`Uredi osnovu vrste „${B.KINDS[i.kind].toLowerCase()}“`, () => { wallKind = i.kind; E.select(null); }, 'wide'),
+      ...autoBlock()];
+  }
+
+  /* ---------- korak „Grejanje“ ---------- */
+  const dot = color => kit().h('i', { class: 'dot', style: 'background:' + color });
+
+  function heatingLeft(tools) {
+    const { h, heading, selectField, numField, button, note, floorBar } = kit();
+    const p = P(), st = p.heating;
+    const options = [['', { name: 'Nije izabrano', color: '#ccd3d6' }], ...Object.entries(H.SYSTEMS).filter(([id]) => id !== 'bez')];
+    const overrides = p.floors.some(f => f.rooms.some(r => r.heat || r.temp));
+    const water = p.floors.some(f => M.analysis(f).rooms.some(r => { const s = H.systemFor(p, r); return s && H.SYSTEMS[s].water; }));
+    const climate = H.CLIMATE.some(c => c[0] === st.te);
+    return [floorBar(),
+      h('section', {}, heading('Alati'), h('div', { class: 'tools' }, tools)),
+      h('section', {}, heading('Grejanje celog objekta'),
+        h('div', { class: 'cardlist small' }, options.map(([id, s]) =>
+          h('button', { class: st.system === id ? 'on' : '', 'data-system': id || 'none', onclick: () => { st.system = id; commit(); } }, h('b', {}, h('span', {}, dot(s.color), s.name))))),
+        st.system ? note(H.SYSTEMS[st.system].note) : note('Izaberi sistem: grejna tela se sama rasporede prema zidovima, prozorima i nameštaju.'),
+        overrides && button('Vrati sve sobe na ovaj izbor', () => { for (const f of p.floors) for (const r of f.rooms) { delete r.heat; delete r.temp; } commit(); }, 'wide')),
+      water && h('section', {}, heading('Izvor toplote'),
+        selectField('source', null, st.source, Object.entries(H.SOURCES).map(([id, s]) => [id, s.name]), v => { st.source = v; commit(); }),
+        note(H.SOURCES[st.source].note)),
+      h('section', {}, heading('Klima i provetravanje'),
+        selectField('climate', 'Mesto (najniža računska temperatura)', climate ? st.te : 'own', [...H.CLIMATE.map(([t, n]) => [t, `${n}: ${t} °C`]), ['own', climate ? 'Druga vrednost (upiši ispod)' : `Druga: ${st.te} °C`]], v => { if (v !== 'own') { st.te = +v; commit(); } }),
+        numField('te', 'Spoljna temperatura', st.te, '°C', v => { st.te = Math.min(5, v); commit(); }, -35),
+        selectField('air', 'Provetravanje / dihtovanje', st.air, [[0.3, 'Nova, dobro zaptivena gradnja'], [0.5, 'Uobičajeno'], [1, 'Stara stolarija, promaja'], ...([0.3, 0.5, 1].includes(st.air) ? [] : [[st.air, `${st.air} izmena na sat`]])], v => { st.air = +v; commit(); }),
+        note('Temperature su okvirne. Tačne za tvoje mesto daje projektant.')),
+    ];
+  }
+
+  /* isti objekat bez ijednog sloja izolacije, radi poređenja */
+  function bare(p) {
+    const strip = c => Object.assign({}, c, { insul: 'nema', d: 0 });
+    const walls = {};
+    for (const k in p.build.walls) walls[k] = strip(p.build.walls[k]);
+    return Object.assign({}, p, {
+      build: Object.assign({}, p.build, { walls, roof: Object.assign({}, p.build.roof, { insul: 'nema' }), ground: Object.assign({}, p.build.ground, { insul: 'nema' }) }),
+      floors: p.floors.map(f => Object.assign({}, f, { id: f.id + '~', walls: f.walls.map(w => (w.c ? Object.assign({}, w, { c: strip(w.c) }) : w)) })),
+    });
+  }
+
+  const PARTS = { zidovi: 'Zidovi', otvori: 'Prozori i vrata', krov: 'Krov / tavanica', pod: 'Pod', vazduh: 'Provetravanje' };
+  function bars(parts, total) {
+    const { h } = kit();
+    return h('div', { class: 'bars' }, Object.entries(PARTS).filter(([k]) => parts[k] > 0).map(([k, name]) => {
+      const share = parts[k] / total * 100;
+      return h('div', {}, h('span', {}, name), h('b', {}, `${kw(parts[k])} · ${Math.round(share)} %`), h('i', { style: `width:${share.toFixed(1)}%` }));
+    }));
+  }
+
+  function heatingRight() {
+    const { h, heading, stat, note, button } = kit();
+    const p = P(), res = H.compute(p);
+    if (!res.area) return [heading('Proračun grejanja'), note('Prvo napravi zatvorene prostorije u koraku „Raspored“.')];
+    const other = H.compute(bare(p));
+    const out = [heading('Proračun grejanja'),
+      stat('Potrebna toplota', kw(res.total)), stat('Po kvadratu', Math.round(res.total / res.area) + ' W/m²'), stat('Grejana površina', R.fmt(res.area, 1) + ' m²'),
+      res.source && stat(res.source.name, res.source.kw ? `${res.source.kw} kW` : `priključak ${R.fmt(res.source.need, 1)} kW`),
+      res.source && note(res.source.room ? `Mesto: ${res.source.room}. ${res.source.note}` : 'Na zidovima nije nađeno mesto za uređaj: oslobodi zid u ostavi, kuhinji ili hodniku. ' + res.source.note),
+      heading('Gde odlazi toplota'), bars(res.parts, res.total),
+      other.total > res.total * 1.03 && h('p', { class: 'verdict good' }, `Bez ijednog sloja izolacije trebalo bi ${kw(other.total)}, ` + (other.total >= res.total * 2 ? `odnosno oko ${R.fmt(other.total / res.total, 1)} puta više.` : `što je ${Math.round((other.total / res.total - 1) * 100)} % više.`)),
+      button('Promeni zidove i izolaciju', () => PD.ui.setMode('zidovi'), 'wide'),
+    ];
+    out.push(heading('Prostorije'));
+    res.floors.forEach((data, i) => {
+      if (p.floors.length > 1) out.push(h('p', { class: 'note' }, h('b', {}, p.floors[i].name)));
+      out.push(h('div', { class: 'rooms heat' }, data.rooms.map(e => h('button', { onclick: () => { S.floorIndex = i; E.select({ kind: 'room', obj: e.room }); } },
+        h('span', {}, dot(e.system ? H.SYSTEMS[e.system].color : '#ccd3d6'), e.name, e.notes.length && e.system !== 'bez' ? ' ⚠' : ''),
+        h('b', {}, e.heated ? watt(e.q.total) : '-')))));
+    });
+    out.push(note('Uprošćen proračun za planiranje (gubici kroz zidove, otvore, tavanicu i pod, plus provetravanje). Za izvođenje je potreban mašinski projekat.'));
+    return out;
+  }
+
+  function roomHeat(room) {
+    const { h, heading, stat, selectField, numField, button, note } = kit();
+    const p = P(), floor = E.floor(), res = H.compute(p);
+    const entry = res.floors[S.floorIndex].rooms.find(e => e.room.label.x === room.label.x && e.room.label.y === room.label.y);
+    if (!entry) return [];
+    const meta = room.meta || {};
+    const set = (key, value) => { const m = M.roomMeta(floor, room); if (value === '' || value == null) delete m[key]; else m[key] = value; commit(); };
+    const auto = H.systemFor(p, { meta: Object.assign({}, meta, { heat: '' }) });
+    const installed = entry.elements.reduce((s, e) => s + (e.power || 0), 0);
+    return [heading(entry.name),
+      selectField('roomHeat', 'Grejanje ove sobe', meta.heat || '', [['', auto ? `Kao ceo objekat (${H.SYSTEMS[auto].short})` : 'Kao ceo objekat (nije izabrano)'], ...Object.entries(H.SYSTEMS).map(([id, s]) => [id, s.name])], v => set('heat', v)),
+      numField('roomTemp', 'Željena temperatura', H.temperature(room), '°C', v => set('temp', Math.max(5, Math.min(30, v))), 5),
+      meta.temp && button('Uobičajena temperatura', () => set('temp', null), 'wide'),
+      stat('Površina', R.m2(room.area)),
+      entry.heated && stat('Potrebno', watt(entry.q.total)),
+      entry.heated && stat('Po kvadratu', Math.round(entry.q.total / (room.area / 10000)) + ' W/m²'),
+      installed > 0 && stat('Postavljeno', watt(installed)),
+      heading('Raspoređeno'), h('p', {}, H.describe(entry)),
+      ...entry.notes.map(n => h('p', { class: 'verdict mid' }, n)),
+      entry.system && entry.system !== 'bez' && note(H.SYSTEMS[entry.system].note),
+      entry.heated && heading('Gubici toplote'), entry.heated && bars(entry.q, entry.q.total),
+      button('Pregled celog objekta', () => E.select(null), 'wide'),
+      note('Grejna tela se sama pomeraju kada promeniš zidove, prozore ili nameštaj.')];
+  }
+
+  /* ---------- prostor ispred placa ---------- */
+  function setFront(depth, left, right) {
+    const p = P();
+    p.front = X.makeFront(p.plot, depth, left, right);
+    S.selection = null;
+    commit(); E.fit();
+  }
+
+  /* pojas popločanog trotoara uz spoljnu ivicu prostora */
+  function addSidewalk() {
+    const p = P(), e = X.streetEdge(p.plot), size = X.frontSize(p);
+    const wide = Math.min(150, size.depth);
+    const at = (along, away) => ({ x: Math.round(e.a.x + e.ux * along + e.nx * away), y: Math.round(e.a.y + e.uy * along + e.ny * away) });
+    p.yard.surfaces.push({ id: M.uid(), type: 'ploce', points: [at(size.from, size.depth - wide), at(size.to, size.depth - wide), at(size.to, size.depth), at(size.from, size.depth)] });
+    commit();
+    kit().toast('Dodat je trotoar širine ' + R.fmt(wide / 100, 1) + ' m. U koraku „Dvorište“ možeš da mu promeniš materijal i oblik.');
+  }
+
+  function frontPanel() {
+    const { heading, stat, numField, button, note, toast } = kit();
+    const p = P();
+    if (p.type !== 'kuca' || !p.plot) return [];
+    const out = [heading('Prostor ispred placa')];
+    if (!X.streetEdge(p.plot)) return [...out, note('U koraku „Plac“ označi koja ivica je ka ulici.')];
+    if (!p.front) {
+      return [...out, note('Zemljište između ograde i ulice koje uređuješ (travnjak, trotoar, prilaz, parking, zelenilo).'),
+        button('+ Dodaj prostor ispred placa', () => { setFront(500, 0, 0); toast('Dodat je prostor dubine 5 m. Mere menjaš u desnom panelu.'); }, 'primary wide')];
+    }
+    const size = X.frontSize(p), e = X.streetEdge(p.plot);
+    /* na koju stranu crteža ide produžetak */
+    const toward = k => (Math.abs(e.ux) >= Math.abs(e.uy) ? (e.ux * k > 0 ? 'udesno' : 'ulevo') : (e.uy * k > 0 ? 'nadole' : 'nagore'));
+    const change = patch => { const s = Object.assign({}, size, patch); setFront(s.depth, s.left, s.right); };
+    return [...out,
+      stat('Površina', R.m2(Math.abs(G.area(p.front.points)))),
+      numField('frontD', 'Dubina (od ulične ivice)', size.depth / 100, 'm', v => change({ depth: Math.min(5000, v * 100) }), 0.5),
+      numField('frontL', 'Produženje ' + toward(-1), size.left / 100, 'm', v => change({ left: Math.min(5000, v * 100) }), 0),
+      numField('frontR', 'Produženje ' + toward(1), size.right / 100, 'm', v => change({ right: Math.min(5000, v * 100) }), 0),
+      button('Dodaj trotoar uz ulicu', addSidewalk, 'wide'),
+      button('Ukloni prostor ispred placa', () => { p.front = null; S.selection = null; commit(); E.fit(); }, 'danger wide'),
+      note('Staze, parking, drveće i ostalo dodaješ u koraku „Dvorište“. Oblik prostora menjaš u koraku „Plac“: prevuci tačke, dvoklik na ivicu dodaje novu (upis mera ovde vraća pravougaonik).')];
+  }
+
+  /* Menja plac tako da prostor ispred ostane priljubljen uz ulicu. */
+  function keepFront(change) {
+    const p = P();
+    const size = p.front && p.plot && X.streetEdge(p.plot) ? X.frontSize(p) : null;
+    change();
+    if (size) p.front = X.makeFront(p.plot, size.depth, size.left, size.right);
+  }
+
+  return { wallsLeft, wallsRight, wallDetail, heatingLeft, heatingRight, roomHeat, frontPanel, keepFront };
+})();
